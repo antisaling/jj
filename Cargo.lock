@@ -2848,6 +2848,7 @@ dependencies = [
  "async-trait",
  "blake2",
  "bstr",
+ "crc32fast",
  "eyre",
  "futures 0.3.34",
  "gix",
