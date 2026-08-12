@@ -24,6 +24,10 @@ use jj_lib::backend::BackendError;
 use jj_lib::backend::BackendResult;
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
+#[cfg(feature = "git")]
+use jj_lib::git_backend::GitBackend;
+#[cfg(feature = "git")]
+use jj_lib::git_backend::GitWriteBatchGuard;
 use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::id_prefix::IdPrefixContext;
 use jj_lib::index::IndexError;
@@ -467,6 +471,8 @@ pub struct WorkspaceOperationRunner {
     may_snapshot_working_copy: bool,
     /// Whether to export changes back to the working copy and Git refs.
     may_update_working_copy: bool,
+    #[cfg(feature = "git")]
+    _git_write_batch: Option<GitWriteBatchGuard>,
 }
 
 impl WorkspaceOperationRunner {
@@ -483,6 +489,11 @@ impl WorkspaceOperationRunner {
     ) -> Self {
         let may_snapshot_working_copy = may_snapshot_working_copy && !options.ignore_working_copy;
         let may_update_working_copy = may_snapshot_working_copy && options.integrate_operation;
+        #[cfg(feature = "git")]
+        let git_write_batch = repo
+            .store()
+            .backend_impl::<GitBackend>()
+            .map(GitBackend::start_write_batch);
         Self {
             workspace,
             user_repo: ReadonlyUserRepo::new(repo, env.new_id_prefix_context()),
@@ -490,6 +501,8 @@ impl WorkspaceOperationRunner {
             options,
             may_snapshot_working_copy,
             may_update_working_copy,
+            #[cfg(feature = "git")]
+            _git_write_batch: git_write_batch,
         }
     }
 
@@ -1417,6 +1430,11 @@ to the current parents may contain changes from multiple commits.
             .maybe_commit_transaction(tx, description)
             .await?;
         self.user_repo = ReadonlyUserRepo::new(repo, self.env.new_id_prefix_context());
+
+        #[cfg(feature = "git")]
+        if let Some(write_batch) = self._git_write_batch.take() {
+            write_batch.finish()?;
+        }
 
         // Update working copy before reporting repo changes, so that
         // potential errors while reporting changes (broken pipe, etc)
