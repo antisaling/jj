@@ -27,6 +27,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use futures::AsyncRead;
 use futures::AsyncReadExt as _;
+use futures::future::try_join_all;
 use futures::io::Cursor;
 use futures::stream::BoxStream;
 use jiff::ZonedDateTime;
@@ -951,6 +952,20 @@ pub trait Backend: Any + Send + Sync + Debug {
     /// Writes the given tree at the given path to the backend and returns its
     /// ID.
     async fn write_tree(&self, path: &RepoPath, contents: &Tree) -> BackendResult<TreeId>;
+
+    /// Writes the given trees at the same path to the backend and returns their
+    /// IDs in input order.
+    ///
+    /// Backends that can batch or parallelize tree writes should override this
+    /// method.
+    async fn write_trees(&self, path: &RepoPath, contents: &[Tree]) -> BackendResult<Vec<TreeId>> {
+        try_join_all(
+            contents
+                .iter()
+                .map(|contents| self.write_tree(path, contents)),
+        )
+        .await
+    }
 
     /// Reads the commit with the given ID.
     ///
