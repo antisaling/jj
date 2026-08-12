@@ -3664,6 +3664,8 @@ pub enum GitPushError {
     Subprocess(#[from] GitSubprocessError),
     /// The repo is not backed by a [`GitBackend`].
     #[error(transparent)]
+    Backend(#[from] BackendError),
+    #[error(transparent)]
     UnexpectedBackend(#[from] UnexpectedGitBackendError),
 }
 
@@ -3838,6 +3840,7 @@ pub fn push_updates(
     }
 
     let git_backend = get_git_backend(repo.store())?;
+    git_backend.flush_active_write_batch()?;
     let git_repo = git_backend.git_repo();
     let git_ctx = GitSubprocessContext::from_git_backend(git_backend, subprocess_options);
 

@@ -1004,6 +1004,20 @@ pub trait Backend: Any + Send + Sync + Debug {
     /// objects created after `keep_newer` will be preserved. This mitigates a
     /// risk of deleting new commits created concurrently by another process.
     async fn gc(&self, heads: &[CommitId], keep_newer: SystemTime) -> BackendResult<()>;
+
+    /// Perform garbage collection.
+    async fn gc_with_options(&self, heads: &[CommitId], options: GcOptions) -> BackendResult<()> {
+        self.gc(heads, options.keep_newer).await
+    }
+}
+
+/// Options controlling backend garbage collection.
+#[derive(Clone, Copy, Debug)]
+pub struct GcOptions {
+    /// Objects created after this time must be preserved.
+    pub keep_newer: SystemTime,
+    /// Whether unreachable objects should be retained in a compact cruft store.
+    pub use_cruft: bool,
 }
 
 impl dyn Backend {

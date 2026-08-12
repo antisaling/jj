@@ -34,6 +34,7 @@ use jj_lib::backend::CopyHistory;
 use jj_lib::backend::CopyId;
 use jj_lib::backend::CopyRecord;
 use jj_lib::backend::FileId;
+use jj_lib::backend::GcOptions;
 use jj_lib::backend::RelatedCopy;
 use jj_lib::backend::SigningFn;
 use jj_lib::backend::SymlinkId;
@@ -214,6 +215,10 @@ impl Backend for JitBackend {
         head: &CommitId,
     ) -> BackendResult<BoxStream<'_, BackendResult<CopyRecord>>> {
         self.inner.get_copy_records(paths, root, head)
+    }
+
+    async fn gc_with_options(&self, heads: &[CommitId], options: GcOptions) -> BackendResult<()> {
+        self.inner.gc_with_options(heads, options).await
     }
 
     async fn gc(&self, heads: &[CommitId], keep_newer: SystemTime) -> BackendResult<()> {

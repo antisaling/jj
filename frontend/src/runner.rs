@@ -476,6 +476,14 @@ pub struct WorkspaceOperationRunner {
 }
 
 impl WorkspaceOperationRunner {
+    #[cfg(feature = "git")]
+    fn flush_git_write_batch(&mut self) -> BackendResult<()> {
+        if let Some(write_batch) = self._git_write_batch.as_mut() {
+            write_batch.flush()?;
+        }
+        Ok(())
+    }
+
     /// Creates a runner for `workspace` with `repo` loaded. The working copy
     /// is only snapshotted if `may_snapshot_working_copy` is true and
     /// [`RunnerOptions::ignore_working_copy`] is false, and only updated if
@@ -1042,6 +1050,10 @@ to the current parents may contain changes from multiple commits.
             // state to it without updating working copy files.
             locked_ws.locked_wc().reset(&wc_commit).await?;
             tx.repo_mut().rebase_descendants().await?;
+            #[cfg(feature = "git")]
+            if let Some(write_batch) = self._git_write_batch.as_mut() {
+                write_batch.flush()?;
+            }
             let repo = self
                 .options
                 .maybe_commit_transaction(tx, "import git head")
@@ -1292,6 +1304,11 @@ to the current parents may contain changes from multiple commits.
             }
 
             #[cfg(feature = "git")]
+            if let Some(write_batch) = self._git_write_batch.as_mut() {
+                write_batch.flush()?;
+            }
+
+            #[cfg(feature = "git")]
             if self.env.working_copy_shared_with_git() && self.options.integrate_operation {
                 try_reset_git_head(
                     event_handler,
@@ -1405,6 +1422,13 @@ to the current parents may contain changes from multiple commits.
             maybe_new_wc_commit
         };
 
+        // Make every backend object and its metadata durable before publishing
+        // Git refs, the Git index, or the jj operation that references it. If
+        // anything below fails, these objects are merely unreachable and can
+        // be collected later.
+        #[cfg(feature = "git")]
+        self.flush_git_write_batch()?;
+
         #[cfg(feature = "git")]
         if self.env.working_copy_shared_with_git() && self.may_update_working_copy {
             if let Some(wc_commit) = &maybe_new_wc_commit {
@@ -1430,11 +1454,6 @@ to the current parents may contain changes from multiple commits.
             .maybe_commit_transaction(tx, description)
             .await?;
         self.user_repo = ReadonlyUserRepo::new(repo, self.env.new_id_prefix_context());
-
-        #[cfg(feature = "git")]
-        if let Some(write_batch) = self._git_write_batch.take() {
-            write_batch.finish()?;
-        }
 
         // Update working copy before reporting repo changes, so that
         // potential errors while reporting changes (broken pipe, etc)

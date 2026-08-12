@@ -32,6 +32,7 @@ use jj_core::backend::CopyHistory;
 use jj_core::backend::CopyId;
 use jj_core::backend::CopyRecord;
 use jj_core::backend::FileId;
+use jj_core::backend::GcOptions;
 use jj_core::backend::RelatedCopy;
 use jj_core::backend::SigningFn;
 use jj_core::backend::SymlinkId;
@@ -206,6 +207,10 @@ impl Backend for SecretBackend {
         head: &CommitId,
     ) -> BackendResult<BoxStream<'_, BackendResult<CopyRecord>>> {
         self.inner.get_copy_records(paths, root, head)
+    }
+
+    async fn gc_with_options(&self, heads: &[CommitId], options: GcOptions) -> BackendResult<()> {
+        self.inner.gc_with_options(heads, options).await
     }
 
     async fn gc(&self, heads: &[CommitId], keep_newer: SystemTime) -> BackendResult<()> {

@@ -791,6 +791,7 @@ jj currently does not support partial clones. To use jj with this repository, tr
                 GitPushError::Subprocess(_) if err.is_object_format_mismatch() => {
                     user_error(err).hinted(OBJECT_FORMAT_MISMATCH_HINT)
                 }
+                GitPushError::Backend(err) => err.into(),
                 GitPushError::Subprocess(_) => user_error(err),
                 GitPushError::UnexpectedBackend(_) => user_error(err),
             }

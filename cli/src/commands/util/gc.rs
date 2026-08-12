@@ -17,6 +17,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use itertools::Itertools as _;
+use jj_lib::backend::GcOptions;
 use jj_lib::repo::Repo as _;
 
 use crate::cli_util::CommandHelper;
@@ -65,6 +66,15 @@ pub async fn cmd_util_gc(
         .await?;
 
     let new_heads = repo.index().all_heads_for_gc()?.collect_vec();
-    repo.store().backend().gc(&new_heads, keep_newer).await?;
+    repo.store()
+        .backend()
+        .gc_with_options(
+            &new_heads,
+            GcOptions {
+                keep_newer,
+                use_cruft: args.expire.is_none(),
+            },
+        )
+        .await?;
     Ok(())
 }
