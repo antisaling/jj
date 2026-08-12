@@ -2746,6 +2746,7 @@ dependencies = [
 name = "jj-core"
 version = "0.48.0"
 dependencies = [
+ "ahash",
  "async-trait",
  "blake2",
  "bstr",
