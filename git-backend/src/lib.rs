@@ -15,7 +15,7 @@
 //! Git backend for the Jujutsu version control system.
 
 #![warn(missing_docs)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(unused_must_use)]
 
 pub mod git_backend;
