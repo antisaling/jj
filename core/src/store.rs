@@ -56,7 +56,7 @@ pub struct Store {
     signer: Signer,
     // Concurrent cache misses for the same object share a single backend read.
     commit_cache: CachedLoader<CommitId, Arc<backend::Commit>>,
-    tree_cache: CachedLoader<(RepoPathBuf, TreeId), Arc<backend::Tree>>,
+    tree_cache: CachedLoader<TreeId, Arc<backend::Tree>>,
     merge_options: MergeOptions,
 }
 
@@ -219,14 +219,13 @@ impl Store {
         dir: &RepoPath,
         id: &TreeId,
     ) -> BackendResult<Arc<backend::Tree>> {
-        let key = (dir.to_owned(), id.clone());
         self.tree_cache
-            .get_or_load(&key, || {
+            .get_or_load(id, || {
                 let store = self.clone();
-                let key = key.clone();
+                let dir = dir.to_owned();
+                let id = id.clone();
                 async move {
-                    let (dir, id) = &key;
-                    let data = store.backend.read_tree(dir, id).await?;
+                    let data = store.backend.read_tree(&dir, &id).await?;
                     Ok(Arc::new(data))
                 }
             })
@@ -241,8 +240,7 @@ impl Store {
     ) -> BackendResult<Tree> {
         let tree_id = self.backend.write_tree(path, &tree).await?;
         let data = Arc::new(tree);
-        self.tree_cache
-            .insert((path.to_owned(), tree_id.clone()), data.clone());
+        self.tree_cache.insert(tree_id.clone(), data.clone());
 
         Ok(Tree::new(self.clone(), path.to_owned(), tree_id, data))
     }
