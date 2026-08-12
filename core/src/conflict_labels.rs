@@ -15,6 +15,7 @@
 //! Labels for conflicted trees.
 
 use std::fmt;
+use std::hash::Hash;
 
 use crate::merge::Merge;
 
@@ -115,6 +116,22 @@ impl ConflictLabels {
             (Self::from_merge(labels.cloned()), simplified.cloned())
         } else {
             let simplified = merge.simplify();
+            (Self::unlabeled(), simplified)
+        }
+    }
+
+    /// Hash-indexed version of [`Self::simplify_with`].
+    pub fn simplify_with_hash<T: Eq + Hash + Clone>(&self, merge: &Merge<T>) -> (Self, Merge<T>) {
+        if self.has_labels() {
+            let (labels, simplified) = self
+                .labels
+                .as_ref()
+                .zip(merge.as_ref())
+                .simplify_by_with_hash(|&(_label, item)| item)
+                .unzip();
+            (Self::from_merge(labels.cloned()), simplified.cloned())
+        } else {
+            let simplified = merge.simplify_with_hash();
             (Self::unlabeled(), simplified)
         }
     }

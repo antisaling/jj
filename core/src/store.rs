@@ -16,6 +16,7 @@
 
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::mem;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -39,6 +40,7 @@ use crate::commit::Commit;
 use crate::files::MergeOptions;
 use crate::merge::Merge;
 use crate::merged_tree::MergedTree;
+use crate::object_id::ObjectId as _;
 use crate::repo_path::RepoPath;
 use crate::repo_path::RepoPathBuf;
 use crate::signing::Signer;
@@ -47,9 +49,17 @@ use crate::tree::Tree;
 // There are more tree objects than commits, and trees are often shared across
 // commits.
 pub(crate) const COMMIT_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(100).unwrap();
-// Large rebases revisit trees across many generations. Keep enough parsed trees
-// around that those reads don't fall back to the Git object database again.
-const TREE_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
+// Large rebases revisit trees across many generations. Bound the cache by memory
+// instead of object count because tree sizes vary by orders of magnitude.
+const TREE_CACHE_CAPACITY_BYTES: NonZeroUsize = NonZeroUsize::new(3 * 1024 * 1024 * 1024).unwrap();
+
+fn tree_cache_weight(key: &TreeId, value: &Arc<backend::Tree>) -> usize {
+    mem::size_of::<TreeId>()
+        + key.as_bytes().len()
+        + mem::size_of::<Arc<backend::Tree>>()
+        + 2 * mem::size_of::<usize>()
+        + value.estimated_size_bytes()
+}
 
 /// Wraps the low-level backend and makes it return more convenient types. Also
 /// adds caching.
@@ -81,7 +91,7 @@ impl Store {
             backend,
             signer,
             commit_cache: CachedLoader::new(COMMIT_CACHE_CAPACITY),
-            tree_cache: CachedLoader::new(TREE_CACHE_CAPACITY),
+            tree_cache: CachedLoader::with_weight(TREE_CACHE_CAPACITY_BYTES, tree_cache_weight),
             merge_options,
         })
     }
@@ -256,6 +266,10 @@ impl Store {
         self.backend.read_file(path, id).await
     }
 
+    pub async fn read_file_bytes(&self, path: &RepoPath, id: &FileId) -> BackendResult<Vec<u8>> {
+        self.backend.read_file_bytes(path, id).await
+    }
+
     /// Writes the contents of a file to the backend.
     pub async fn write_file(
         &self,
@@ -263,6 +277,14 @@ impl Store {
         contents: &mut (dyn AsyncRead + Send + Unpin),
     ) -> BackendResult<FileId> {
         self.backend.write_file(path, contents).await
+    }
+
+    pub async fn write_file_bytes(
+        &self,
+        path: &RepoPath,
+        contents: &[u8],
+    ) -> BackendResult<FileId> {
+        self.backend.write_file_bytes(path, contents).await
     }
 
     /// Reads the target of a symlink.

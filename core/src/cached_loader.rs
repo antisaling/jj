@@ -14,12 +14,15 @@
 
 //! LRU cache that deduplicates concurrent loads of the same key.
 
+use std::collections::hash_map::RandomState;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use clru::CLruCache;
+use clru::CLruCacheConfig;
+use clru::WeightScale;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures::future::Shared;
@@ -51,7 +54,20 @@ use futures::future::WeakShared;
 /// Callers that arrive later join the poisoned load and panic as well, until
 /// all callers holding it have been dropped.
 pub(crate) struct CachedLoader<K, V> {
-    entries: Mutex<CLruCache<K, Entry<V>>>,
+    entries: Mutex<CLruCache<K, Entry<V>, RandomState, CacheWeight<K, V>>>,
+}
+
+struct CacheWeight<K, V> {
+    weight: fn(&K, &V) -> usize,
+}
+
+impl<K, V> WeightScale<K, Entry<V>> for CacheWeight<K, V> {
+    fn weight(&self, key: &K, value: &Entry<V>) -> usize {
+        match value {
+            Entry::Loaded(value) => (self.weight)(key, value),
+            Entry::Loading(_) => 0,
+        }
+    }
 }
 
 enum Entry<V> {
@@ -84,14 +100,25 @@ where
     V: Clone + Send + Sync + 'static,
 {
     pub fn new(capacity: NonZeroUsize) -> Self {
+        Self::with_weight(capacity, |_, _| 0)
+    }
+
+    pub fn with_weight(capacity: NonZeroUsize, weight: fn(&K, &V) -> usize) -> Self {
         Self {
-            entries: Mutex::new(CLruCache::new(capacity)),
+            entries: Mutex::new(CLruCache::with_config(
+                CLruCacheConfig::new(capacity).with_scale(CacheWeight { weight }),
+            )),
         }
     }
 
     /// Stores `value` in the cache.
     pub fn insert(&self, key: K, value: V) {
-        self.entries.lock().unwrap().put(key, Entry::Loaded(value));
+        drop(
+            self.entries
+                .lock()
+                .unwrap()
+                .put_with_weight(key, Entry::Loaded(value)),
+        );
     }
 
     /// Removes all values from the cache. Loads that are in progress still
@@ -160,10 +187,10 @@ where
             .boxed()
             .shared()
         };
-        entries.put(
+        drop(entries.put_with_weight(
             key.clone(),
             Entry::Loading(shared_load.downgrade().unwrap()),
-        );
+        ));
         StartLoad::Started(shared_load, error_slot)
     }
 
@@ -193,20 +220,15 @@ where
     /// load.
     fn store_loaded(&self, key: &K, value: &V) {
         let mut entries = self.entries.lock().unwrap();
-        match entries.get_mut(key) {
-            Some(Entry::Loaded(_)) => {}
-            Some(entry) => *entry = Entry::Loaded(value.clone()),
-            // The entry was evicted while the load was in progress.
-            None => {
-                entries.put(key.clone(), Entry::Loaded(value.clone()));
-            }
+        if !matches!(entries.peek(key), Some(Entry::Loaded(_))) {
+            drop(entries.put_with_weight(key.clone(), Entry::Loaded(value.clone())));
         }
     }
 }
 
 /// Returns the cached value for `key` or the load of it that may still succeed.
 fn lookup_entry<K: Eq + Hash, V: Clone>(
-    entries: &mut CLruCache<K, Entry<V>>,
+    entries: &mut CLruCache<K, Entry<V>, RandomState, CacheWeight<K, V>>,
     key: &K,
 ) -> Lookup<V> {
     match entries.get(key) {
@@ -246,6 +268,38 @@ mod tests {
             Some(Entry::Loaded(value)) => Some(value.clone()),
             Some(Entry::Loading(_)) | None => None,
         }
+    }
+
+    #[test]
+    fn test_weighted_cache_evicts_loaded_values() {
+        let loader =
+            CachedLoader::<u32, String>::with_weight(NonZeroUsize::new(6).unwrap(), |_, value| {
+                value.len()
+            });
+        loader.insert(1, "first".to_owned());
+        loader.insert(2, "next".to_owned());
+        assert_eq!(cached_value(&loader, &1), None);
+        assert_eq!(cached_value(&loader, &2).as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn test_weighted_load_does_not_cache_oversized_values() {
+        let loader =
+            CachedLoader::<u32, String>::with_weight(NonZeroUsize::new(6).unwrap(), |_, value| {
+                value.len()
+            });
+        let calls = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let result = loader
+                .get_or_load(&1, || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async { Ok::<_, ()>("oversized".to_owned()) }
+                })
+                .block_on();
+            assert_eq!(result.as_deref(), Ok("oversized"));
+            assert_eq!(cached_value(&loader, &1), None);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]

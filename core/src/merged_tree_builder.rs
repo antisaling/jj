@@ -116,7 +116,7 @@ impl MergedTreeBuilder {
         if let Some(tree_id) = new_tree_ids.resolve_trivial(store.merge_options().same_change) {
             return Ok(MergedTree::resolved(store, tree_id.clone()));
         }
-        let (labels, new_tree_ids) = labels.simplify_with(&new_tree_ids);
+        let (labels, new_tree_ids) = labels.simplify_with_hash(&new_tree_ids);
         Ok(MergedTree::new(store, new_tree_ids, labels))
     }
 

@@ -56,6 +56,10 @@ impl RepoPathComponentBuf {
             Err(InvalidNewRepoPathError { value })
         }
     }
+
+    pub fn heap_size_bytes(&self) -> usize {
+        self.value.capacity()
+    }
 }
 
 /// Borrowed `RepoPath` component.
