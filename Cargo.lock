@@ -2767,6 +2767,7 @@ dependencies = [
  "jj-core-proc-macros",
  "maplit",
  "pollster",
+ "rayon",
  "ref-cast",
  "regex",
  "sapling-renderdag",
