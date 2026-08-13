@@ -484,6 +484,16 @@ impl WorkspaceOperationRunner {
         Ok(())
     }
 
+    /// Flushes buffered Git writes and releases the object-store lock while
+    /// keeping the write batch active.
+    #[cfg(feature = "git")]
+    pub fn flush_and_release_git_write_batch_object_store_lock(&mut self) -> BackendResult<()> {
+        if let Some(write_batch) = self._git_write_batch.as_mut() {
+            write_batch.flush_and_release_object_store_lock()?;
+        }
+        Ok(())
+    }
+
     /// Creates a runner for `workspace` with `repo` loaded. The working copy
     /// is only snapshotted if `may_snapshot_working_copy` is true and
     /// [`RunnerOptions::ignore_working_copy`] is false, and only updated if
@@ -1454,6 +1464,12 @@ to the current parents may contain changes from multiple commits.
             .maybe_commit_transaction(tx, description)
             .await?;
         self.user_repo = ReadonlyUserRepo::new(repo, self.env.new_id_prefix_context());
+
+        // The working-copy lock can be acquired by another command while it
+        // is snapshotting. Do not hold the Git object-store lock while waiting
+        // for it, or the two commands can deadlock in opposite lock order.
+        #[cfg(feature = "git")]
+        self.flush_and_release_git_write_batch_object_store_lock()?;
 
         // Update working copy before reporting repo changes, so that
         // potential errors while reporting changes (broken pipe, etc)
