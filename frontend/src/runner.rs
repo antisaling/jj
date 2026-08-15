@@ -728,6 +728,10 @@ impl WorkspaceOperationRunner {
 
                 let stale_wc_commit = runner.get_wc_commit().await?.unwrap();
 
+                #[cfg(feature = "git")]
+                if let Some(write_batch) = runner._git_write_batch.take() {
+                    write_batch.finish()?;
+                }
                 let Self { workspace, env, .. } = runner;
                 let mut runner = Self::load_at_head(event_handler, workspace, env, options).await?;
                 runner
@@ -800,6 +804,12 @@ impl WorkspaceOperationRunner {
             Err(RunnerError::StaleWorkingCopy(_)) if auto_update_stale => {
                 // This is done here rather than inside snapshot_working_copy()
                 // to avoid recursive locking of the working copy.
+                //
+                // Finish the old write batch before recovery loads another backend.
+                #[cfg(feature = "git")]
+                if let Some(write_batch) = self._git_write_batch.take() {
+                    write_batch.finish()?;
+                }
                 let Self {
                     workspace,
                     env,

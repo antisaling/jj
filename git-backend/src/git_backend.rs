@@ -245,7 +245,7 @@ struct BufferedGitObject {
 
 const MIN_BUFFERED_OBJECTS_PER_PACK: usize = 128;
 const MIN_BUFFERED_BYTES_PER_PACK: usize = 1024 * 1024;
-const MAX_BUFFERED_GIT_OBJECT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_BUFFERED_GIT_OBJECT_BYTES: usize = 1024 * 1024 * 1024;
 // Command-scoped batching can create many packs before Git GC or a multi-pack
 // index consolidates them. gix's default is only 32 index slots, which makes
 // the next checkpoint fail with InsufficientSlots.
