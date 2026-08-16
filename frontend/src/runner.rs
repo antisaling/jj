@@ -476,6 +476,19 @@ pub struct WorkspaceOperationRunner {
 }
 
 impl WorkspaceOperationRunner {
+    /// Starts batching Git backend object/metadata writes for this runner if
+    /// not already active.
+    #[cfg(feature = "git")]
+    pub fn start_git_write_batch(&mut self) {
+        if self._git_write_batch.is_none() {
+            self._git_write_batch = self
+                .repo()
+                .store()
+                .backend_impl::<GitBackend>()
+                .map(GitBackend::start_write_batch);
+        }
+    }
+
     #[cfg(feature = "git")]
     fn flush_git_write_batch(&mut self) -> BackendResult<()> {
         if let Some(write_batch) = self._git_write_batch.as_mut() {
@@ -507,11 +520,6 @@ impl WorkspaceOperationRunner {
     ) -> Self {
         let may_snapshot_working_copy = may_snapshot_working_copy && !options.ignore_working_copy;
         let may_update_working_copy = may_snapshot_working_copy && options.integrate_operation;
-        #[cfg(feature = "git")]
-        let git_write_batch = repo
-            .store()
-            .backend_impl::<GitBackend>()
-            .map(GitBackend::start_write_batch);
         Self {
             workspace,
             user_repo: ReadonlyUserRepo::new(repo, env.new_id_prefix_context()),
@@ -519,8 +527,10 @@ impl WorkspaceOperationRunner {
             options,
             may_snapshot_working_copy,
             may_update_working_copy,
+            // Read-only commands may still load this runner. Start batching
+            // only once a path is known to mutate the repository.
             #[cfg(feature = "git")]
-            _git_write_batch: git_write_batch,
+            _git_write_batch: None,
         }
     }
 
@@ -921,6 +931,9 @@ impl WorkspaceOperationRunner {
     ) -> Result<SnapshotStats, RunnerError> {
         self.check_working_copy_writable()?;
 
+        #[cfg(feature = "git")]
+        self.start_git_write_batch();
+
         let workspace_name = self.workspace.workspace_name().to_owned();
         let mut locked_ws = self.workspace.start_working_copy_mutation().await?;
         let (repo, new_commit) = workspace::create_and_check_out_recovery_commit(
@@ -1275,6 +1288,16 @@ to the current parents may contain changes from multiple commits.
             locked_ws.locked_wc().snapshot(&options).await?
         };
         if new_tree.tree_ids_and_labels() != wc_commit.tree().tree_ids_and_labels() {
+            #[cfg(feature = "git")]
+            if self._git_write_batch.is_none() {
+                self._git_write_batch = self
+                    .user_repo
+                    .repo()
+                    .store()
+                    .backend_impl::<GitBackend>()
+                    .map(GitBackend::start_write_batch);
+            }
+
             let mut tx = self
                 .options
                 .start_transaction(self.user_repo.repo(), &workspace_name);

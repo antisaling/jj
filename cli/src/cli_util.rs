@@ -1996,6 +1996,9 @@ impl WorkspaceCommandHelper {
     }
 
     pub fn start_transaction(&mut self) -> WorkspaceCommandTransaction<'_> {
+        #[cfg(feature = "git")]
+        self.runner.start_git_write_batch();
+
         let tx = self.runner.start_transaction();
         let id_prefix_context = self.runner.user_repo().id_prefix_context().clone();
         WorkspaceCommandTransaction {
@@ -2387,6 +2390,17 @@ impl WorkspaceCommandTransaction<'_> {
     /// helper's workspace.
     pub fn set_workspace_name(&mut self, workspace_name: &WorkspaceName) {
         self.tx.set_workspace_name(workspace_name);
+    }
+
+    /// Releases the Git object-store lock while keeping this transaction's write batch active.
+    /// Interactive editors must not hold the lock while waiting for user input.
+    #[cfg(feature = "git")]
+    pub(crate) fn release_git_write_batch_object_store_lock(
+        &mut self,
+    ) -> jj_lib::backend::BackendResult<()> {
+        self.helper
+            .runner
+            .flush_and_release_git_write_batch_object_store_lock()
     }
 
     pub fn check_out(&mut self, commit: &Commit) -> Result<Commit, CheckOutCommitError> {

@@ -175,6 +175,9 @@ pub(crate) async fn cmd_describe(
         )
         .await?;
 
+        #[cfg(feature = "git")]
+        tx.release_git_write_batch_object_store_lock()?;
+
         if let [(_, intro, temp_commit)] = &*temp_commits {
             let template = description_template(ui, &tx, intro, temp_commit)?;
             let description = edit_description(&text_editor, &template)?;

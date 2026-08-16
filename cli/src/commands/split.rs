@@ -390,6 +390,8 @@ pub(crate) async fn cmd_split(
             (first_commit.id(), first_intro, first_commit.clone()),
             (second_commit.id(), second_intro, second_commit.clone()),
         ];
+        #[cfg(feature = "git")]
+        tx.release_git_write_batch_object_store_lock()?;
         let descriptions = edit_multiple_descriptions(ui, &text_editor, &tx, &temp_commits)?
             .validate_commit_descriptions()?;
         first_commit_builder.set_description(&descriptions[first_commit.id()]);
