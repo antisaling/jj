@@ -496,7 +496,7 @@ impl CommandHelper {
         // Recovery may merge concurrent operations, which --at-op=@ forbids.
         let auto_update_stale = workspace_command.env().base.auto_update_stale()?
             && self.data.global_args.at_operation.is_none();
-        let (workspace_command, stats) = workspace_command
+        let (mut workspace_command, stats) = workspace_command
             .snapshot_or_recover_stale(
                 ui,
                 &snapshot_config,
@@ -504,6 +504,15 @@ impl CommandHelper {
                 auto_update_stale,
             )
             .await?;
+
+        // Snapshotting may have flushed a Git write batch and left the
+        // object-store lock held. Release it before returning the helper: a
+        // read-only command such as `jj log` can then block in its pager
+        // without blocking unrelated Git readers or writers.
+        #[cfg(feature = "git")]
+        workspace_command
+            .runner
+            .flush_and_release_git_write_batch_object_store_lock()?;
 
         let changed = old_repo.op_id() != workspace_command.repo().op_id();
         Ok((workspace_command, stats, changed))
