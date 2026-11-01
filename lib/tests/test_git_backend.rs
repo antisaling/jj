@@ -389,6 +389,88 @@ fn test_copy_detection() -> TestResult {
 }
 
 #[test]
+fn test_copy_detection_many_fuzzy_candidates() -> TestResult {
+    for copy in [false, true] {
+        for num_files in [8, 32] {
+            let test_repo = TestRepo::init_with_backend(TestRepoBackend::Git);
+            let repo = &test_repo.repo;
+            let mut before = vec![(repo_path_buf("exact-source"), "exact\n".to_owned())];
+            let mut after = vec![(repo_path_buf("exact-target"), "exact\n".to_owned())];
+            let mut expected = hashmap! {
+                "exact-target".to_owned() => "exact-source".to_owned(),
+            };
+            for i in 0..num_files {
+                let source = format!("source-{i:02}");
+                let target = format!("target-{i:02}");
+                before.push((
+                    repo_path_buf(&source),
+                    format!("file {i}\nline two\nline three\nold\n"),
+                ));
+                after.push((
+                    repo_path_buf(&target),
+                    format!("file {i}\nline two\nline three\nnew\n"),
+                ));
+                if copy {
+                    after.push((
+                        repo_path_buf(&source),
+                        format!("file {i}\nline two\nline three\nmodified\n"),
+                    ));
+                }
+                expected.insert(target, source);
+            }
+            let mut tx = repo.start_transaction();
+            let commit_a = make_commit(
+                &mut tx,
+                vec![repo.store().root_commit_id().clone()],
+                &before
+                    .iter()
+                    .map(|(p, s)| (p.as_ref(), s.as_str()))
+                    .collect_vec(),
+            );
+            let commit_b = make_commit(
+                &mut tx,
+                vec![commit_a.id().clone()],
+                &after
+                    .iter()
+                    .map(|(p, s)| (p.as_ref(), s.as_str()))
+                    .collect_vec(),
+            );
+            assert_eq!(
+                get_copy_records(repo.store(), None, &commit_a, &commit_b),
+                expected,
+                "copy={copy}, num_files={num_files}",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_copy_detection_fuzzy_filename_tiebreak() -> TestResult {
+    let test_repo = TestRepo::init_with_backend(TestRepoBackend::Git);
+    let repo = &test_repo.repo;
+    let mut tx = repo.start_transaction();
+    let commit_a = make_commit(
+        &mut tx,
+        vec![repo.store().root_commit_id().clone()],
+        &[
+            (repo_path("a"), "header\nsame\nline\nold\n"),
+            (repo_path("b"), "header\nsame\nline\nold\n"),
+        ],
+    );
+    let commit_b = make_commit(
+        &mut tx,
+        vec![commit_a.id().clone()],
+        &[(repo_path("new/b"), "header\nsame\nline\nnew\n")],
+    );
+    assert_eq!(
+        get_copy_records(repo.store(), None, &commit_a, &commit_b),
+        hashmap! { "new/b".to_owned() => "b".to_owned() },
+    );
+    Ok(())
+}
+
+#[test]
 fn test_copy_detection_file_and_dir() -> TestResult {
     let test_repo = TestRepo::init_with_backend(TestRepoBackend::Git);
     let repo = &test_repo.repo;
