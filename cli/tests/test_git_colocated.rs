@@ -108,6 +108,36 @@ fn test_git_colocated() -> TestResult {
 }
 
 #[test]
+fn test_git_colocated_tag_with_locked_index() -> TestResult {
+    let test_env = TestEnvironment::default();
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "repo"])
+        .success();
+    let work_dir = test_env.work_dir("repo");
+    let git_repo = git::open(work_dir.root());
+    work_dir.write_file("file", "contents");
+    work_dir.run_jj(["commit", "-m", "release"]).success();
+    let head = git_repo.head_id()?.detach();
+    let index = work_dir.read_file(".git/index");
+
+    // Hold Git's index lock through a tag operation that leaves the working copy unchanged.
+    work_dir.write_file(".git/index.lock", "");
+    work_dir.run_jj(["tag", "set", "-r@-", "release"]).success();
+
+    assert_eq!(
+        git_repo
+            .find_reference("refs/tags/release")?
+            .peel_to_id()?
+            .detach(),
+        head
+    );
+    assert_eq!(git_repo.head_id()?.detach(), head);
+    assert_eq!(work_dir.read_file(".git/index"), index);
+    assert!(work_dir.root().join(".git/index.lock").exists());
+    Ok(())
+}
+
+#[test]
 fn test_git_colocated_intent_to_add() -> TestResult {
     let test_env = TestEnvironment::default();
     test_env
