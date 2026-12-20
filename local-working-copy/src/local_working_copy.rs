@@ -118,6 +118,7 @@ use once_cell::unsync::OnceCell;
 use pollster::FutureExt as _;
 use prost::Message as _;
 use rayon::iter::IntoParallelIterator as _;
+use rayon::iter::IntoParallelRefIterator as _;
 use rayon::prelude::IndexedParallelIterator as _;
 use rayon::prelude::ParallelIterator as _;
 use thiserror::Error;
@@ -2279,6 +2280,94 @@ fn snapshot_error_for_mtime_out_of_range(err: MtimeOutOfRange, path: &Path) -> S
     }
 }
 
+const CHECKOUT_WRITE_BATCH_SIZE: usize = 1024;
+
+struct PendingFileWrite {
+    path: RepoPathBuf,
+    disk_path: PathBuf,
+    file_id: FileId,
+    exec_bit: ExecBit,
+    present_file_deleted: bool,
+}
+
+enum PendingFileWriteOutcome {
+    Written(FileState),
+    Skipped,
+    AccessDenied,
+}
+
+fn write_pending_file(
+    store: &Store,
+    target_eol_strategy: &TargetEolStrategy,
+    item: &PendingFileWrite,
+) -> Result<PendingFileWriteOutcome, CheckoutError> {
+    let Some(mut file) = open_new_file_for_checkout(&item.disk_path, item.present_file_deleted)?
+    else {
+        return Ok(PendingFileWriteOutcome::Skipped);
+    };
+    let bytes = match store.read_file_bytes(&item.path, &item.file_id).block_on() {
+        Ok(bytes) => bytes,
+        Err(BackendError::ReadAccessDenied { .. }) => {
+            drop(file);
+            fs::remove_file(&item.disk_path).ok();
+            return Ok(PendingFileWriteOutcome::AccessDenied);
+        }
+        Err(err) => {
+            drop(file);
+            fs::remove_file(&item.disk_path).ok();
+            return Err(err.into());
+        }
+    };
+    let write_res = (|| -> Result<FileState, CheckoutError> {
+        let size = if target_eol_strategy.is_none() {
+            file.write_all(&bytes)
+                .map_err(|err| CheckoutError::Other {
+                    message: format!(
+                        "Failed to write the content to the file {}",
+                        item.disk_path.display()
+                    ),
+                    err: err.into(),
+                })?;
+            bytes.len() as u64
+        } else {
+            let contents = target_eol_strategy
+                .convert_eol_for_update(&bytes[..])
+                .block_on()
+                .map_err(|err| CheckoutError::Other {
+                    message: "Failed to convert the EOL for the content".to_string(),
+                    err: err.into(),
+                })?;
+            copy_async_to_sync(contents, &mut file)
+                .block_on()
+                .map_err(|err| CheckoutError::Other {
+                    message: format!(
+                        "Failed to write the content to the file {}",
+                        item.disk_path.display()
+                    ),
+                    err: err.into(),
+                })? as u64
+        };
+        set_executable_file(item.exec_bit, &file)
+            .map_err(|err| checkout_error_for_stat_error(err, &item.disk_path))?;
+        // Read the file state from the file descriptor. That way, we know that
+        // the file exists and is of the expected type, and the stat information
+        // is accurate (mtime is set at write time and won't change on close).
+        let metadata = file
+            .metadata()
+            .map_err(|err| checkout_error_for_stat_error(err, &item.disk_path))?;
+        FileState::for_file(item.exec_bit, size, &metadata)
+            .map_err(|err| checkout_error_for_mtime_out_of_range(err, &item.disk_path))
+    })();
+    match write_res {
+        Ok(file_state) => Ok(PendingFileWriteOutcome::Written(file_state)),
+        Err(err) => {
+            drop(file);
+            fs::remove_file(&item.disk_path).ok();
+            Err(err)
+        }
+    }
+}
+
 /// Functions to update local-disk files from the store.
 impl TreeState {
     async fn write_file(
@@ -2455,253 +2544,307 @@ impl TreeState {
         let mut changed_file_states = Vec::new();
         let mut deleted_files = HashSet::new();
         let mut prev_created_path: RepoPathBuf = RepoPathBuf::root();
+        let mut pending_file_writes: Vec<PendingFileWrite> = Vec::new();
+        let mut pending_folded_paths: HashSet<String> = HashSet::new();
 
-        let mut process_diff_entry = async |path: RepoPathBuf,
-                                            before: MergedTreeValue,
-                                            after: MaterializedTreeValue|
-               -> Result<(), CheckoutError> {
-            if after.is_absent() {
-                stats.removed_files += 1;
-            } else if before.is_absent() {
-                stats.added_files += 1;
-            } else {
-                stats.updated_files += 1;
-            }
-
-            // Existing Git submodule can be a non-empty directory on disk. We
-            // shouldn't attempt to manage it as a tracked path.
-            //
-            // TODO: It might be better to add general support for paths not
-            // tracked by jj than processing submodules specially. For example,
-            // paths excluded by .gitignore can be marked as such so that
-            // newly-"unignored" paths won't be snapshotted automatically.
-            if matches!(before.as_normal(), Some(TreeValue::GitSubmodule(_)))
-                && matches!(after, MaterializedTreeValue::GitSubmodule(_))
-            {
-                eprintln!("ignoring git submodule at {path:?}");
-                // Not updating the file state as if there were no diffs. Leave
-                // the state type as FileType::GitSubmodule if it was before.
+        let flush_pending_file_writes = |pending_file_writes: &mut Vec<PendingFileWrite>,
+                                         pending_folded_paths: &mut HashSet<String>,
+                                         stats: &mut CheckoutStats,
+                                         changed_file_states: &mut Vec<(RepoPathBuf, FileState)>,
+                                         deleted_files: &mut HashSet<RepoPathBuf>,
+                                         prev_created_path: &mut RepoPathBuf,
+                                         store: &Store,
+                                         target_eol_strategy: &TargetEolStrategy|
+         -> Result<(), CheckoutError> {
+            if pending_file_writes.is_empty() {
                 return Ok(());
             }
+            pending_folded_paths.clear();
+            let batch = mem::take(pending_file_writes);
+            // Rayon `par_iter().map(...).collect()` preserves input order so
+            // `changed_file_states` and error reporting remain deterministic.
+            let outcomes: Vec<_> = if batch.len() == 1 {
+                vec![write_pending_file(store, target_eol_strategy, &batch[0])]
+            } else {
+                batch
+                    .par_iter()
+                    .map(|item| write_pending_file(store, target_eol_strategy, item))
+                    .collect()
+            };
+            for (item, outcome) in iter::zip(batch, outcomes) {
+                match outcome? {
+                    PendingFileWriteOutcome::Written(file_state) => {
+                        changed_file_states.push((item.path, file_state));
+                    }
+                    PendingFileWriteOutcome::Skipped => {
+                        changed_file_states.push((item.path, FileState::placeholder()));
+                        stats.skipped_files += 1;
+                    }
+                    PendingFileWriteOutcome::AccessDenied => {
+                        *prev_created_path = RepoPathBuf::root();
+                        let mut parent_dir = item.disk_path.parent().unwrap();
+                        loop {
+                            if fs::remove_dir(parent_dir).is_err() {
+                                break;
+                            }
+                            parent_dir = parent_dir.parent().unwrap();
+                        }
+                        deleted_files.insert(item.path);
+                    }
+                }
+            }
+            Ok(())
+        };
 
+        let prepare_disk_path = |working_copy_path: &Path,
+                                 path: &RepoPath,
+                                 prev_created_path: &mut RepoPathBuf|
+         -> Result<Option<PathBuf>, CheckoutError> {
             // This path and the previous one we did work for may have a common prefix. We
             // can adjust the "working copy" path to the parent directory which we know
             // is already created. If there is no common prefix, this will by default use
             // RepoPath::root() as the common prefix.
             let (common_prefix, adjusted_diff_file_path) =
-                path.split_common_prefix(&prev_created_path);
+                path.split_common_prefix(prev_created_path);
 
-            let disk_path = if adjusted_diff_file_path.is_root() {
+            if adjusted_diff_file_path.is_root() {
                 // The path being "root" here implies that the entire path has already been
                 // created.
-                //
-                // e.g we may have have already processed a path like: "foo/bar/baz" and this is
-                // our `prev_created_path`.
-                //
-                // and the current path is:
-                // "foo/bar"
-                //
-                // This results in a common prefix of "foo/bar" with empty string for the
-                // remainder since its entire prefix has already been created.
-                // This means that we _dont_ need to create its parent dirs
-                // either.
-
-                path.to_fs_path(self.working_copy_path())?
+                Ok(Some(path.to_fs_path(working_copy_path)?))
             } else {
-                let adjusted_working_copy_path =
-                    common_prefix.to_fs_path(self.working_copy_path())?;
+                let adjusted_working_copy_path = common_prefix.to_fs_path(working_copy_path)?;
 
                 // Create parent directories no matter if after.is_present(). This
                 // ensures that the path never traverses symlinks.
                 let Some(disk_path) =
                     create_parent_dirs(&adjusted_working_copy_path, adjusted_diff_file_path)?
                 else {
-                    changed_file_states.push((path, FileState::placeholder()));
-                    stats.skipped_files += 1;
-                    return Ok(());
+                    return Ok(None);
                 };
 
                 // Cache this path for the next iteration. This must occur after
                 // `create_parent_dirs` to ensure that the path is only set when
                 // no symlinks are encountered. Otherwise there could be
                 // opportunity for a filesystem write-what-where attack.
-                prev_created_path = path
+                *prev_created_path = path
                     .parent()
                     .map(RepoPath::to_owned)
                     .expect("diff path has no parent");
 
-                disk_path
-            };
-
-            // If the path was present, check reserved path first and delete it.
-            let present_file_deleted = before.is_present()
-                && if matches!(before.as_normal(), Some(TreeValue::GitSubmodule(_))) {
-                    remove_old_submodule_dir(&disk_path)?
-                } else {
-                    remove_old_file(&disk_path)?
-                };
-
-            // Regular files, fake symlinks, and conflict files open the target
-            // file once (O_CREAT|O_EXCL) and validate the open descriptor
-            // directly, avoiding the create+unlink probe.
-            let writes_regular_file = matches!(
-                after,
-                MaterializedTreeValue::File(_)
-                    | MaterializedTreeValue::FileConflict(_)
-                    | MaterializedTreeValue::OtherConflict { .. }
-            ) || (matches!(after, MaterializedTreeValue::Symlink { .. })
-                && !self.symlink_support);
-
-            let open_file = if writes_regular_file {
-                match open_new_file_for_checkout(&disk_path, present_file_deleted)? {
-                    Some(file) => Some(file),
-                    None => {
-                        changed_file_states.push((path, FileState::placeholder()));
-                        stats.skipped_files += 1;
-                        return Ok(());
-                    }
-                }
-            } else {
-                // If not, create temporary file to test the path validity.
-                if !present_file_deleted && !can_create_new_file(&disk_path)? {
-                    if matches!(after, MaterializedTreeValue::GitSubmodule(_)) && disk_path.is_dir()
-                    {
-                        // Failing to materialize submodule, over a directory which
-                        // is presumably the submodule before it was added in a
-                        // commit, is not an error.
-                        // Falling through to the "after" state code, to set the
-                        // correct file state.
-                    } else if matches!(before.as_normal(), Some(TreeValue::GitSubmodule(_)))
-                        && after.is_absent()
-                    {
-                        // Failing to delete un-tracked submodule directory is not
-                        // an error, as the, possibly untracked, contents would
-                        // otherwise be lost.
-                        // Falling through to the "after" state code in case there
-                        // are parents to be deleted.
-                    } else {
-                        changed_file_states.push((path, FileState::placeholder()));
-                        stats.skipped_files += 1;
-                        return Ok(());
-                    }
-                }
-                None
-            };
-
-            // We get the previous executable bit from the file states and not
-            // the tree value because only the file states store the on-disk
-            // executable bit.
-            let get_prev_exec = || self.file_states().get_exec_bit(&path);
-
-            // TODO: Check that the file has not changed before overwriting/removing it.
-            let file_state = match after {
-                MaterializedTreeValue::Absent | MaterializedTreeValue::AccessDenied(_) => {
-                    // Reset the previous path to avoid scenarios where this path is deleted,
-                    // then on the next iteration recreation is skipped because of this
-                    // optimization.
-                    prev_created_path = RepoPathBuf::root();
-
-                    let mut parent_dir = disk_path.parent().unwrap();
-                    loop {
-                        if fs::remove_dir(parent_dir).is_err() {
-                            break;
-                        }
-
-                        parent_dir = parent_dir.parent().unwrap();
-                    }
-                    deleted_files.insert(path);
-                    return Ok(());
-                }
-                MaterializedTreeValue::File(file) => {
-                    let exec_bit =
-                        ExecBit::new_from_repo(file.executable, self.exec_policy, get_prev_exec);
-                    self.write_file(open_file.unwrap(), &disk_path, file.reader, exec_bit, true)
-                        .await?
-                }
-                MaterializedTreeValue::Symlink { id: _, target } => {
-                    if self.symlink_support {
-                        self.write_symlink(&disk_path, target)?
-                    } else {
-                        // The fake symlink file shouldn't be executable.
-                        self.write_file(
-                            open_file.unwrap(),
-                            &disk_path,
-                            target.as_bytes(),
-                            ExecBit(false),
-                            false,
-                        )
-                        .await?
-                    }
-                }
-                MaterializedTreeValue::GitSubmodule(_) => {
-                    eprintln!("ignoring git submodule at {path:?}");
-                    // Git behavior: Create the submodule directory but don't
-                    // populate/overwrite the contents.
-                    match fs::create_dir(&disk_path) {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(err) => eprintln!(
-                            "warning: failed to create submodule directory {path:?}: {err}"
-                        ),
-                    }
-                    FileState::for_gitsubmodule()
-                }
-                MaterializedTreeValue::Tree(_) => {
-                    panic!("unexpected tree entry in diff at {path:?}");
-                }
-                MaterializedTreeValue::FileConflict(file) => {
-                    let conflict_marker_len =
-                        choose_materialized_conflict_marker_len(&file.contents);
-                    let options = ConflictMaterializeOptions {
-                        marker_style: self.conflict_marker_style,
-                        marker_len: Some(conflict_marker_len),
-                        merge: self.store.merge_options().clone(),
-                    };
-                    let exec_bit = ExecBit::new_from_repo(
-                        file.executable.unwrap_or(false),
-                        self.exec_policy,
-                        get_prev_exec,
-                    );
-                    let contents =
-                        materialize_merge_result_to_bytes(&file.contents, &file.labels, &options);
-                    let mut file_state = self
-                        .write_conflict(open_file.unwrap(), &disk_path, &contents, exec_bit)
-                        .await?;
-                    file_state.materialized_conflict_data = Some(MaterializedConflictData {
-                        conflict_marker_len: conflict_marker_len.try_into().unwrap_or(u32::MAX),
-                    });
-                    file_state
-                }
-                MaterializedTreeValue::OtherConflict { id, labels } => {
-                    // Unless all terms are regular files, we can't do much
-                    // better than trying to describe the merge.
-                    let contents = id.describe(&labels);
-                    // Since this is a dummy file, it shouldn't be executable.
-                    self.write_conflict(
-                        open_file.unwrap(),
-                        &disk_path,
-                        contents.as_bytes(),
-                        ExecBit(false),
-                    )
-                    .await?
-                }
-            };
-            changed_file_states.push((path, file_state));
-            Ok(())
+                Ok(Some(disk_path))
+            }
         };
 
-        let mut diff_stream = old_tree
-            .diff_for_file_system(new_tree, matcher)
-            .map(async |TreeDiffEntry { path, values }| match values {
-                Ok(diff) => {
-                    let result =
-                        materialize_tree_value(&self.store, &path, diff.after, new_tree.labels())
-                            .await;
-                    (path, result.map(|value| (diff.before, value)))
+        let process_materialized_entry =
+            async |tree_state: &TreeState,
+                   stats: &mut CheckoutStats,
+                   changed_file_states: &mut Vec<(RepoPathBuf, FileState)>,
+                   deleted_files: &mut HashSet<RepoPathBuf>,
+                   prev_created_path: &mut RepoPathBuf,
+                   path: RepoPathBuf,
+                   before: MergedTreeValue,
+                   after: MaterializedTreeValue|
+                   -> Result<(), CheckoutError> {
+                if after.is_absent() {
+                    stats.removed_files += 1;
+                } else if before.is_absent() {
+                    stats.added_files += 1;
+                } else {
+                    stats.updated_files += 1;
                 }
-                Err(err) => (path, Err(err)),
-            })
-            .buffered(self.store.concurrency());
+
+                // Existing Git submodule can be a non-empty directory on disk. We
+                // shouldn't attempt to manage it as a tracked path.
+                //
+                // TODO: It might be better to add general support for paths not
+                // tracked by jj than processing submodules specially. For example,
+                // paths excluded by .gitignore can be marked as such so that
+                // newly-"unignored" paths won't be snapshotted automatically.
+                if matches!(before.as_normal(), Some(TreeValue::GitSubmodule(_)))
+                    && matches!(after, MaterializedTreeValue::GitSubmodule(_))
+                {
+                    eprintln!("ignoring git submodule at {path:?}");
+                    // Not updating the file state as if there were no diffs. Leave
+                    // the state type as FileType::GitSubmodule if it was before.
+                    return Ok(());
+                }
+
+                let Some(disk_path) =
+                    prepare_disk_path(tree_state.working_copy_path(), &path, prev_created_path)?
+                else {
+                    changed_file_states.push((path, FileState::placeholder()));
+                    stats.skipped_files += 1;
+                    return Ok(());
+                };
+
+                // If the path was present, check reserved path first and delete it.
+                let present_file_deleted = before.is_present()
+                    && if matches!(before.as_normal(), Some(TreeValue::GitSubmodule(_))) {
+                        remove_old_submodule_dir(&disk_path)?
+                    } else {
+                        remove_old_file(&disk_path)?
+                    };
+
+                // Regular files, fake symlinks, and conflict files open the target
+                // file once (O_CREAT|O_EXCL) and validate the open descriptor
+                // directly, avoiding the create+unlink probe.
+                let writes_regular_file = matches!(
+                    after,
+                    MaterializedTreeValue::File(_)
+                        | MaterializedTreeValue::FileConflict(_)
+                        | MaterializedTreeValue::OtherConflict { .. }
+                ) || (matches!(after, MaterializedTreeValue::Symlink { .. })
+                    && !tree_state.symlink_support);
+
+                let open_file = if writes_regular_file {
+                    match open_new_file_for_checkout(&disk_path, present_file_deleted)? {
+                        Some(file) => Some(file),
+                        None => {
+                            changed_file_states.push((path, FileState::placeholder()));
+                            stats.skipped_files += 1;
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    // If not, create temporary file to test the path validity.
+                    if !present_file_deleted && !can_create_new_file(&disk_path)? {
+                        if matches!(after, MaterializedTreeValue::GitSubmodule(_))
+                            && disk_path.is_dir()
+                        {
+                            // Failing to materialize submodule, over a directory which
+                            // is presumably the submodule before it was added in a
+                            // commit, is not an error.
+                            // Falling through to the "after" state code, to set the
+                            // correct file state.
+                        } else if matches!(before.as_normal(), Some(TreeValue::GitSubmodule(_)))
+                            && after.is_absent()
+                        {
+                            // Failing to delete un-tracked submodule directory is not
+                            // an error, as the, possibly untracked, contents would
+                            // otherwise be lost.
+                            // Falling through to the "after" state code in case there
+                            // are parents to be deleted.
+                        } else {
+                            changed_file_states.push((path, FileState::placeholder()));
+                            stats.skipped_files += 1;
+                            return Ok(());
+                        }
+                    }
+                    None
+                };
+
+                // We get the previous executable bit from the file states and not
+                // the tree value because only the file states store the on-disk
+                // executable bit.
+                let get_prev_exec = || tree_state.file_states().get_exec_bit(&path);
+
+                // TODO: Check that the file has not changed before overwriting/removing it.
+                let file_state = match after {
+                    MaterializedTreeValue::Absent | MaterializedTreeValue::AccessDenied(_) => {
+                        // Reset the previous path to avoid scenarios where this path is deleted,
+                        // then on the next iteration recreation is skipped because of this
+                        // optimization.
+                        *prev_created_path = RepoPathBuf::root();
+
+                        let mut parent_dir = disk_path.parent().unwrap();
+                        loop {
+                            if fs::remove_dir(parent_dir).is_err() {
+                                break;
+                            }
+
+                            parent_dir = parent_dir.parent().unwrap();
+                        }
+                        deleted_files.insert(path);
+                        return Ok(());
+                    }
+                    MaterializedTreeValue::File(file) => {
+                        let exec_bit = ExecBit::new_from_repo(
+                            file.executable,
+                            tree_state.exec_policy,
+                            get_prev_exec,
+                        );
+                        tree_state
+                            .write_file(open_file.unwrap(), &disk_path, file.reader, exec_bit, true)
+                            .await?
+                    }
+                    MaterializedTreeValue::Symlink { id: _, target } => {
+                        if tree_state.symlink_support {
+                            tree_state.write_symlink(&disk_path, target)?
+                        } else {
+                            // The fake symlink file shouldn't be executable.
+                            tree_state
+                                .write_file(
+                                    open_file.unwrap(),
+                                    &disk_path,
+                                    target.as_bytes(),
+                                    ExecBit(false),
+                                    false,
+                                )
+                                .await?
+                        }
+                    }
+                    MaterializedTreeValue::GitSubmodule(_) => {
+                        eprintln!("ignoring git submodule at {path:?}");
+                        // Git behavior: Create the submodule directory but don't
+                        // populate/overwrite the contents.
+                        match fs::create_dir(&disk_path) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(err) => eprintln!(
+                                "warning: failed to create submodule directory {path:?}: {err}"
+                            ),
+                        }
+                        FileState::for_gitsubmodule()
+                    }
+                    MaterializedTreeValue::Tree(_) => {
+                        panic!("unexpected tree entry in diff at {path:?}");
+                    }
+                    MaterializedTreeValue::FileConflict(file) => {
+                        let conflict_marker_len =
+                            choose_materialized_conflict_marker_len(&file.contents);
+                        let options = ConflictMaterializeOptions {
+                            marker_style: tree_state.conflict_marker_style,
+                            marker_len: Some(conflict_marker_len),
+                            merge: tree_state.store.merge_options().clone(),
+                        };
+                        let exec_bit = ExecBit::new_from_repo(
+                            file.executable.unwrap_or(false),
+                            tree_state.exec_policy,
+                            get_prev_exec,
+                        );
+                        let contents = materialize_merge_result_to_bytes(
+                            &file.contents,
+                            &file.labels,
+                            &options,
+                        );
+                        let mut file_state = tree_state
+                            .write_conflict(open_file.unwrap(), &disk_path, &contents, exec_bit)
+                            .await?;
+                        file_state.materialized_conflict_data = Some(MaterializedConflictData {
+                            conflict_marker_len: conflict_marker_len.try_into().unwrap_or(u32::MAX),
+                        });
+                        file_state
+                    }
+                    MaterializedTreeValue::OtherConflict { id, labels } => {
+                        // Unless all terms are regular files, we can't do much
+                        // better than trying to describe the merge.
+                        let contents = id.describe(&labels);
+                        // Since this is a dummy file, it shouldn't be executable.
+                        tree_state
+                            .write_conflict(
+                                open_file.unwrap(),
+                                &disk_path,
+                                contents.as_bytes(),
+                                ExecBit(false),
+                            )
+                            .await?
+                    }
+                };
+                changed_file_states.push((path, file_state));
+                Ok(())
+            };
+
+        let mut diff_stream = old_tree.diff_for_file_system(new_tree, matcher);
 
         // If a conflicted file didn't change between the two trees, but the conflict
         // labels did, we still need to re-materialize it in the working copy. We don't
@@ -2724,18 +2867,137 @@ impl TreeState {
                 HashMap::new()
             };
 
-        while let Some((path, data)) = diff_stream.next().await {
-            let (before, after) = data?;
+        while let Some(TreeDiffEntry { path, values }) = diff_stream.next().await {
+            let diff = values?;
             conflicts_to_rematerialize.remove(&path);
-            process_diff_entry(path, before, after).await?;
+
+            // Fast path: regular files whose names cannot alias `.git`/`.jj`
+            // are batched after sequential parent-dir creation so blob reads
+            // and file writes run in parallel across Rayon workers.
+            if let Some(TreeValue::File { id, executable, .. }) = diff.after.as_normal()
+                && path
+                    .split()
+                    .is_some_and(|(_, name)| cannot_alias_reserved_name(OsStr::new(name.as_internal_str())))
+            {
+                let folded = path.as_internal_file_string().to_ascii_lowercase();
+                let collides_pending = pending_folded_paths.contains(&folded)
+                    || folded
+                        .match_indices('/')
+                        .any(|(i, _)| pending_folded_paths.contains(&folded[..i]));
+                if collides_pending || pending_file_writes.len() >= CHECKOUT_WRITE_BATCH_SIZE {
+                    flush_pending_file_writes(
+                        &mut pending_file_writes,
+                        &mut pending_folded_paths,
+                        &mut stats,
+                        &mut changed_file_states,
+                        &mut deleted_files,
+                        &mut prev_created_path,
+                        &self.store,
+                        &self.target_eol_strategy,
+                    )?;
+                }
+
+                let before_was_absent = diff.before.is_absent();
+                if before_was_absent {
+                    stats.added_files += 1;
+                } else {
+                    stats.updated_files += 1;
+                }
+
+                let Some(disk_path) =
+                    prepare_disk_path(self.working_copy_path(), &path, &mut prev_created_path)?
+                else {
+                    flush_pending_file_writes(
+                        &mut pending_file_writes,
+                        &mut pending_folded_paths,
+                        &mut stats,
+                        &mut changed_file_states,
+                        &mut deleted_files,
+                        &mut prev_created_path,
+                        &self.store,
+                        &self.target_eol_strategy,
+                    )?;
+                    changed_file_states.push((path, FileState::placeholder()));
+                    stats.skipped_files += 1;
+                    continue;
+                };
+
+                let present_file_deleted = !before_was_absent
+                    && if matches!(diff.before.as_normal(), Some(TreeValue::GitSubmodule(_))) {
+                        remove_old_submodule_dir(&disk_path)?
+                    } else {
+                        remove_old_file(&disk_path)?
+                    };
+
+                let exec_bit = ExecBit::new_from_repo(*executable, self.exec_policy, || {
+                    self.file_states().get_exec_bit(&path)
+                });
+                pending_folded_paths.insert(folded);
+                pending_file_writes.push(PendingFileWrite {
+                    path,
+                    disk_path,
+                    file_id: id.clone(),
+                    exec_bit,
+                    present_file_deleted,
+                });
+                continue;
+            }
+
+            // Barrier: flush queued file writes before deletions, symlinks,
+            // submodules, conflicts, or potentially-reserved filenames.
+            flush_pending_file_writes(
+                &mut pending_file_writes,
+                &mut pending_folded_paths,
+                &mut stats,
+                &mut changed_file_states,
+                &mut deleted_files,
+                &mut prev_created_path,
+                &self.store,
+                &self.target_eol_strategy,
+            )?;
+
+            let after =
+                materialize_tree_value(&self.store, &path, diff.after, new_tree.labels()).await?;
+            process_materialized_entry(
+                self,
+                &mut stats,
+                &mut changed_file_states,
+                &mut deleted_files,
+                &mut prev_created_path,
+                path,
+                diff.before,
+                after,
+            )
+            .await?;
         }
+
+        flush_pending_file_writes(
+            &mut pending_file_writes,
+            &mut pending_folded_paths,
+            &mut stats,
+            &mut changed_file_states,
+            &mut deleted_files,
+            &mut prev_created_path,
+            &self.store,
+            &self.target_eol_strategy,
+        )?;
 
         if !conflicts_to_rematerialize.is_empty() {
             for (path, conflict) in conflicts_to_rematerialize {
                 let materialized =
                     materialize_tree_value(&self.store, &path, conflict.clone(), new_tree.labels())
                         .await?;
-                process_diff_entry(path, conflict, materialized).await?;
+                process_materialized_entry(
+                    self,
+                    &mut stats,
+                    &mut changed_file_states,
+                    &mut deleted_files,
+                    &mut prev_created_path,
+                    path,
+                    conflict,
+                    materialized,
+                )
+                .await?;
             }
 
             // We need to re-sort the changed file states since we may have inserted a

@@ -102,7 +102,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 const CHANGE_ID_LENGTH: usize = 16;
-const GIT_TREE_READ_CONCURRENCY: usize = 4;
+const GIT_TREE_READ_CONCURRENCY: usize = 32;
 const GIT_OBJECT_CACHE_SIZE: usize = 3 * 1024 * 1024 * 1024;
 const GIT_PACK_CACHE_SIZE: usize = 3 * 1024 * 1024 * 1024;
 /// Ref namespace used only for preventing GC.
@@ -1506,14 +1506,19 @@ impl GitBackend {
             }
             return Ok(object.data.clone());
         }
+        // Checkout and snapshot already run on Rayon workers. Read from the
+        // worker's dedicated repository to avoid contending on the single
+        // repository mutex, falling back to the main repo if a pack was added
+        // externally.
+        if rayon::current_thread_index().is_some()
+            && let Some(data) = self
+                .read_repos
+                .with_repo(|repo| read_blob_from_git_repo(repo, id, git_blob_id))?
+        {
+            return Ok(data);
+        }
         let locked_repo = self.lock_git_repo();
-        let mut blob = locked_repo
-            .try_find_object(git_blob_id)
-            .map_err(|err| to_read_object_err(err, id))?
-            .ok_or_else(|| not_found_err(id))?
-            .try_into_blob()
-            .map_err(|err| to_read_object_err(err, id))?;
-        Ok(blob.take_data())
+        read_blob_from_git_repo(&locked_repo, id, git_blob_id)?.ok_or_else(|| not_found_err(id))
     }
 
     fn new_diff_platform(&self) -> BackendResult<gix::diff::blob::Platform> {
@@ -2426,6 +2431,23 @@ impl Debug for GitBackend {
             .field("path", &self.git_repo_path())
             .finish()
     }
+}
+
+fn read_blob_from_git_repo(
+    repo: &gix::Repository,
+    id: &FileId,
+    git_blob_id: gix::ObjectId,
+) -> BackendResult<Option<Vec<u8>>> {
+    let Some(object) = repo
+        .try_find_object(git_blob_id)
+        .map_err(|err| to_read_object_err(err, id))?
+    else {
+        return Ok(None);
+    };
+    let mut blob = object
+        .try_into_blob()
+        .map_err(|err| to_read_object_err(err, id))?;
+    Ok(Some(blob.take_data()))
 }
 
 fn read_tree_from_git_repo(
