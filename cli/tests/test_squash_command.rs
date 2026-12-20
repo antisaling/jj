@@ -2651,6 +2651,101 @@ fn test_squash_with_editor_and_empty_message() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn test_squash_fail_on_conflict() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+
+    // Flag is visible in `--help` for capability probing.
+    let help = work_dir.run_jj(["squash", "--help"]).success();
+    assert!(help.stdout.raw().contains("--fail-on-conflict"));
+
+    // Base commit with a file.
+    work_dir.write_file("file", "base\n");
+    work_dir.run_jj(["commit", "-m", "base"]).success();
+
+    // Branch A: edit file to "dest".
+    work_dir.write_file("file", "dest\n");
+    work_dir.run_jj(["bookmark", "create", "-r@", "dest"]).success();
+    work_dir.run_jj(["commit", "-m", "dest"]).success();
+
+    // Clean squash into dest succeeds with --fail-on-conflict.
+    work_dir.write_file("other", "clean\n");
+    work_dir
+        .run_jj(["squash", "--fail-on-conflict", "-m", "dest"])
+        .success();
+    assert_eq!(work_dir.read_file("other"), "clean\n");
+
+    // Branch B off base: edit file to "src", then try to squash into dest.
+    work_dir.run_jj(["new", "dest-", "-m", "src"]).success();
+    work_dir.write_file("file", "src\n");
+    work_dir.run_jj(["status"]).success();
+    let before_op = work_dir.current_operation_id();
+
+    let output = work_dir.run_jj([
+        "squash",
+        "--fail-on-conflict",
+        "--from",
+        "@",
+        "--into",
+        "dest",
+        "-m",
+        "combined",
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("Aborted because the operation produced conflicts"),
+        "unexpected stderr: {}",
+        output.stderr.raw()
+    );
+    assert!(
+        output.stderr.raw().contains("Conflicts would appear in 1 commits:"),
+        "unexpected stderr: {}",
+        output.stderr.raw()
+    );
+    // Zero operation committed and working copy untouched.
+    assert_eq!(work_dir.current_operation_id(), before_op);
+    assert_eq!(work_dir.read_file("file"), "src\n");
+
+    // Squash where destination is clean, but rebasing a descendant (working copy) conflicts.
+    work_dir.run_jj(["new", "dest", "-m", "middle"]).success();
+    work_dir.write_file("desc", "middle\n");
+    work_dir.run_jj(["bookmark", "create", "-r@", "middle"]).success();
+    work_dir.run_jj(["new", "middle", "-m", "child"]).success();
+    work_dir.write_file("desc", "child\n");
+    work_dir.run_jj(["new", "middle-", "-m", "extra"]).success();
+    work_dir.write_file("desc", "extra\n");
+    work_dir.run_jj(["status"]).success();
+    let before_desc_op = work_dir.current_operation_id();
+
+    // Squashing "extra" into "dest" is clean on "dest" (file didn't exist in dest),
+    // but rebasing "middle" (which also added "desc") onto updated "dest" conflicts!
+    let output = work_dir.run_jj([
+        "squash",
+        "--fail-on-conflict",
+        "--from",
+        "@",
+        "--into",
+        "dest",
+        "-m",
+        "dest + extra",
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("Aborted because the operation produced conflicts"),
+        "unexpected stderr: {}",
+        output.stderr.raw()
+    );
+    assert_eq!(work_dir.current_operation_id(), before_desc_op);
+}
+
 #[must_use]
 fn get_description(work_dir: &TestWorkDir, rev: &str) -> CommandOutput {
     work_dir.run_jj(["log", "--no-graph", "-T", "description", "-r", rev])

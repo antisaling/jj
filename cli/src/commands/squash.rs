@@ -187,6 +187,10 @@ pub(crate) struct SquashArgs {
     /// Do not abandon source revisions that become empty
     #[arg(long, short)]
     keep_emptied: bool,
+
+    /// Abort without committing if any resulting commit has conflicts
+    #[arg(long)]
+    fail_on_conflict: bool,
 }
 
 #[instrument(skip_all)]
@@ -425,6 +429,9 @@ pub(crate) async fn cmd_squash(
         }
         let commit = commit_builder.write(tx.repo_mut()).await?;
         let num_rebased = tx.repo_mut().rebase_descendants().await?;
+        if args.fail_on_conflict {
+            tx.check_no_conflicts(ui).await?;
+        }
         if let Some(mut formatter) = ui.status_formatter() {
             if insert_destination_commit {
                 write!(formatter, "Created new commit ")?;
@@ -438,6 +445,10 @@ pub(crate) async fn cmd_squash(
     } else {
         if diff_selector.is_interactive() {
             return Err(user_error("No changes selected"));
+        }
+
+        if args.fail_on_conflict {
+            tx.check_no_conflicts(ui).await?;
         }
 
         if let Some(mut formatter) = ui.status_formatter() {

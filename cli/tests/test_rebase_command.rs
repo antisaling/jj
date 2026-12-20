@@ -3126,6 +3126,105 @@ fn test_rebase_simplify_parents() {
     ");
 }
 
+#[test]
+fn test_rebase_fail_on_conflict() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+
+    // Flag is visible in `--help` for capability probing.
+    let help = work_dir.run_jj(["rebase", "--help"]).success();
+    assert!(help.stdout.raw().contains("--fail-on-conflict"));
+
+    // Base commit.
+    work_dir.write_file("shared", "base\n");
+    work_dir.run_jj(["bookmark", "create", "-r@", "base"]).success();
+    work_dir.run_jj(["commit", "-m", "base"]).success();
+
+    // Mainline commit edits `shared` -> "main".
+    work_dir.write_file("shared", "main\n");
+    work_dir.run_jj(["bookmark", "create", "-r@", "main"]).success();
+    work_dir.run_jj(["commit", "-m", "main"]).success();
+
+    // Clean branch off base edits `other` -> "clean".
+    work_dir.run_jj(["new", "base", "-m", "clean"]).success();
+    work_dir.write_file("other", "clean\n");
+    work_dir.run_jj(["bookmark", "create", "-r@", "clean"]).success();
+
+    // Clean rebase with --fail-on-conflict succeeds.
+    let before_clean = work_dir.current_operation_id();
+    work_dir
+        .run_jj(["rebase", "--fail-on-conflict", "-s", "clean", "-o", "main"])
+        .success();
+    assert_ne!(work_dir.current_operation_id(), before_clean);
+
+    // Conflicting branch off base edits `shared` -> "branch".
+    work_dir.run_jj(["new", "base", "-m", "conflict-branch"]).success();
+    work_dir.write_file("shared", "branch\n");
+    work_dir
+        .run_jj(["bookmark", "create", "-r@", "conflict_branch"])
+        .success();
+    work_dir.run_jj(["status"]).success();
+    let before_conflict_op = work_dir.current_operation_id();
+
+    let output = work_dir.run_jj([
+        "rebase",
+        "--fail-on-conflict",
+        "-s",
+        "conflict_branch",
+        "-o",
+        "main",
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("Aborted because the operation produced conflicts"),
+        "unexpected stderr: {}",
+        output.stderr.raw()
+    );
+    assert!(
+        output.stderr.raw().contains("conflict-branch"),
+        "expected conflicting commit summary in stderr: {}",
+        output.stderr.raw()
+    );
+    assert_eq!(work_dir.current_operation_id(), before_conflict_op);
+
+    // Insert before `default@` (`-B @`): the inserted commit is clean against `main`,
+    // but rebasing `default@` on top of it produces a conflict in `default@`.
+    work_dir.run_jj(["new", "main", "-m", "wc-edit"]).success();
+    work_dir.write_file("wc_file", "from-wc\n");
+
+    work_dir.run_jj(["new", "main", "-m", "lane"]).success();
+    work_dir.write_file("wc_file", "from-lane\n");
+    work_dir.run_jj(["bookmark", "create", "-r@", "lane"]).success();
+
+    // Move working copy back to `wc-edit` (child of `main`).
+    work_dir
+        .run_jj(["edit", r#"description(exact:"wc-edit\n")"#])
+        .success();
+    let before_wc_op = work_dir.current_operation_id();
+
+    let output = work_dir.run_jj(["rebase", "--fail-on-conflict", "-s", "lane", "-B", "@"]);
+    assert!(!output.status.success());
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("Aborted because the operation produced conflicts"),
+        "unexpected stderr: {}",
+        output.stderr.raw()
+    );
+    assert!(
+        output.stderr.raw().contains("wc-edit"),
+        "expected rebased wc commit summary in stderr: {}",
+        output.stderr.raw()
+    );
+    assert_eq!(work_dir.current_operation_id(), before_wc_op);
+    assert_eq!(work_dir.read_file("wc_file"), "from-wc\n");
+}
+
 #[must_use]
 fn get_log_output(work_dir: &TestWorkDir) -> CommandOutput {
     let template = "bookmarks ++ surround(': ', '', parents.map(|c| c.bookmarks()))";

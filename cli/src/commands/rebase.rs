@@ -323,6 +323,10 @@ pub(crate) struct RebaseArgs {
     /// removed.
     #[arg(long)]
     simplify_parents: bool,
+
+    /// Abort without committing if any resulting commit has conflicts
+    #[arg(long)]
+    fail_on_conflict: bool,
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -422,6 +426,9 @@ pub(crate) async fn cmd_rebase(
         }
     }
     let stats = computed_move.apply(tx.repo_mut(), &rebase_options).await?;
+    if args.fail_on_conflict {
+        tx.check_no_conflicts(ui).await?;
+    }
     print_move_commits_stats(ui, &stats)?;
     tx.finish(ui, tx_description(&loc.target)).await?;
 

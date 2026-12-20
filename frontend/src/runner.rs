@@ -964,7 +964,10 @@ to the current parents may contain changes from multiple commits.
 
     /// Rebases descendants of rewritten commits, except those that are
     /// immutable.
-    async fn rebase_mutable_descendants(&self, tx: &mut Transaction) -> Result<usize, RunnerError> {
+    pub async fn rebase_mutable_descendants(
+        &self,
+        tx: &mut Transaction,
+    ) -> Result<usize, RunnerError> {
         rebase_mutable_descendants(&self.env, &self.options, tx).await
     }
 

@@ -2468,6 +2468,51 @@ impl WorkspaceCommandTransaction<'_> {
         self.helper.env.parse_template(ui, &language, template_text)
     }
 
+    /// Rebases any remaining mutable descendants and fails with a user error
+    /// if any commit created or rewritten in this transaction has conflicts.
+    ///
+    /// Must be called before `finish()` so that no operation is committed on
+    /// conflict.
+    pub async fn check_no_conflicts(&mut self, ui: &Ui) -> Result<(), CommandError> {
+        if self.tx.repo().has_rewrites() {
+            self.invalidate_id_prefix_context();
+            self.helper
+                .runner
+                .rebase_mutable_descendants(&mut self.tx)
+                .await?;
+        }
+        let old_heads = RevsetExpression::commits(
+            self.base_repo().view().heads().iter().cloned().collect(),
+        );
+        let new_heads =
+            RevsetExpression::commits(self.repo().view().heads().iter().cloned().collect());
+        let conflicts = RevsetExpression::filter(RevsetFilterPredicate::HasConflict);
+        let added_conflicts_expr = old_heads.range(&new_heads).intersection(&conflicts);
+        let conflicting_commits: Vec<Commit> = added_conflicts_expr
+            .evaluate(self.repo())?
+            .stream()
+            .commits(self.repo().store())
+            .try_collect()
+            .await?;
+        if !conflicting_commits.is_empty() {
+            let mut formatter = ui.stderr_formatter();
+            writeln!(
+                formatter,
+                "Conflicts would appear in {} commits:",
+                conflicting_commits.len(),
+            )?;
+            print_updated_commits(
+                formatter.as_mut(),
+                &self.commit_summary_template(),
+                &conflicting_commits,
+            )?;
+            return Err(user_error(
+                "Aborted because the operation produced conflicts",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn finish(self, ui: &Ui, description: impl Into<String>) -> Result<(), CommandError> {
         let Self { helper, tx, .. } = self;
         helper.finish_transaction(ui, tx, description).await?;
