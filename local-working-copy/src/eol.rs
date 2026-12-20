@@ -48,6 +48,10 @@ impl TargetEolStrategy {
         }
     }
 
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(self.eol_conversion_mode, EolConversionMode::None)
+    }
+
     /// The limit to probe for whether the file is binary is 8KB.
     /// All files strictly smaller than the limit are always
     /// evaluated correctly and in full.

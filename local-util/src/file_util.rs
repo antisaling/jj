@@ -382,6 +382,11 @@ impl FileIdentity {
     pub fn from_file(file: File) -> io::Result<Self> {
         platform::file_identity_from_file(file).map(Self)
     }
+
+    /// Queries file identity of the given open `file` without consuming it.
+    pub fn from_file_ref(file: &File) -> io::Result<Self> {
+        platform::file_identity_from_file_ref(file).map(Self)
+    }
 }
 
 /// Reads from an async source and writes to a sync destination. Does not spawn
@@ -498,6 +503,10 @@ mod platform {
     }
 
     pub fn file_identity_from_file(file: File) -> io::Result<FileIdentity> {
+        file_identity_from_file_ref(&file)
+    }
+
+    pub fn file_identity_from_file_ref(file: &File) -> io::Result<FileIdentity> {
         file.metadata().map(FileIdentity::from_metadata)
     }
 }
@@ -555,6 +564,10 @@ mod platform {
 
     pub fn file_identity_from_file(file: File) -> io::Result<FileIdentity> {
         same_file::Handle::from_file(file)
+    }
+
+    pub fn file_identity_from_file_ref(file: &File) -> io::Result<FileIdentity> {
+        same_file::Handle::from_file(file.try_clone()?)
     }
 }
 
@@ -625,6 +638,13 @@ mod platform {
     }
 
     pub fn file_identity_from_file(_file: File) -> io::Result<FileIdentity> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file identity is not supported on WASI",
+        ))
+    }
+
+    pub fn file_identity_from_file_ref(_file: &File) -> io::Result<FileIdentity> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "file identity is not supported on WASI",
